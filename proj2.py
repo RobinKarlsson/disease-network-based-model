@@ -23,32 +23,37 @@ input:
     float exp_divide - divides number of contacts in the exponential distribution. Increased exp_divide reduces the number of meetings/timestep
 '''
 class Vertex():
-    def __init__(self, time, status = 'susceptible', neighbours = [], gamma = 7, beta = 0.1, beta_symptoms = 0.24,
+    def __init__(self, time, status = 'susceptible', neighbours = None, gamma = 7, beta = 0.1, beta_symptoms = 0.24,
                  prob_symptoms = 0.2, prob_death = 0, prob_death_symptoms = 0, immunity_duration_min = 5000,
                  immunity_duration_max = 6000, new_neighbour_rate = 0.042, drop_neighbour_rate = 0.065, latency = 5,
                  exp_divide = 3.0):
 
+        if neighbours is None:
+            neighbours = []
         self.susceptible, self.exposed, self.infected, self.recovered, self.time = False, False, False, False, time
         self.alive = True
+        self.vaccinated = False
 
         #probability that infected vertex without symptoms infect neighbour, with symptoms
-        self.beta, self.beta_symptoms = abs(np.random.normal(beta, beta*0.15)), abs(np.random.normal(beta_symptoms, beta_symptoms*0.15))
+        self.beta = min(1.0, max(0.0, abs(np.random.normal(beta, beta*0.15))))
+        self.beta_symptoms = min(1.0, max(0.0, abs(np.random.normal(beta_symptoms, beta_symptoms*0.15))))
 
         #time before recovering, time spent in exposed state before becoming infectious as a normal distribution
-        self.gamma, self.latency = abs(np.random.normal(gamma)), abs(np.random.normal(latency))
+        self.gamma = max(0.0, abs(np.random.normal(gamma)))
+        self.latency = max(0.0, abs(np.random.normal(latency)))
 
         #probability of infected vertex dying without symptoms, probability of death with symptoms
         self.prob_death, self.prob_death_symptoms = prob_death, prob_death_symptoms
 
         #probability of symptom onset
-        self.prob_symptoms = abs(np.random.normal(prob_symptoms, prob_symptoms * 0.1))
+        self.prob_symptoms = min(1.0, max(0.0, abs(np.random.normal(prob_symptoms, prob_symptoms * 0.1))))
 
         #time vertex is immune after recovering before becoming susceptible again
         self.immunity_duration = random.randint(immunity_duration_min, immunity_duration_max)
 
         #probability of edge forming between vertex and a neighbours neighbour, probability vertex loses an edge
-        self.new_neighbour_rate = abs(np.random.normal(new_neighbour_rate, new_neighbour_rate * 0.05))
-        self.drop_neighbour_rate = abs(np.random.normal(drop_neighbour_rate, drop_neighbour_rate * 0.05))
+        self.new_neighbour_rate = min(1.0, max(0.0, abs(np.random.normal(new_neighbour_rate, new_neighbour_rate * 0.05))))
+        self.drop_neighbour_rate = min(1.0, max(0.0, abs(np.random.normal(drop_neighbour_rate, drop_neighbour_rate * 0.05))))
 
         self.exp_divide = exp_divide
 
@@ -111,8 +116,7 @@ class Vertex():
         if self.exposed:
             if(self.time + self.latency <= time):
                 self.setStatus('infected', time)
-
-        if self.infected:
+        elif self.infected:
             prob_death = self.prob_death_symptoms if self.has_symptoms else self.prob_death
             beta = self.beta_symptoms if self.has_symptoms else self.beta
 
@@ -132,18 +136,10 @@ class Vertex():
                 self.setStatus('recovered', time)
 
             #meet with a number of contacts given by an exponential distribution
-            for _ in range(min(abs(round(np.random.exponential(len(self.neighbours)/self.exp_divide))), len(self.neighbours))):
-                try:
-                    #pick a random neigbour (might not be susceptible)
-                    neighbour = random.choice(self.neighbours)
-
-                    #if neighbour is susceptible it has a chance to get infected
-                    if(neighbour.susceptible and random.uniform(0, 1) < beta):
-                        neighbour.setStatus('exposed', time)
-
-                #vertex has degree 0
-                except IndexError: 
-                    continue
+            contact_count = min(abs(round(np.random.exponential(len(self.neighbours)/self.exp_divide))), len(self.neighbours))
+            for neighbour in random.sample(self.neighbours, contact_count):
+                if(neighbour.susceptible and random.uniform(0, 1) < beta):
+                    neighbour.setStatus('exposed', time)
 
         elif self.recovered:
             if(self.time + self.immunity_duration <= time):
@@ -172,6 +168,7 @@ class Vertex():
     def setStatus(self, status, time):
         self.susceptible, self.exposed, self.infected, self.recovered = False, False, False, False
         self.has_symptoms = False
+        self.vaccinated = False
 
         if(status == 'susceptible'):
             self.susceptible = True
@@ -189,18 +186,39 @@ class Vertex():
 
 
 
+def buildConfigurationGraph(vertices, degree_targets):
+    degree_targets = [int(target) for target in degree_targets]
+    degree_targets = [min(len(vertices) - 1, max(0, target)) for target in degree_targets]
+    if(sum(degree_targets) % 2 == 1):
+        for i in sorted(range(len(degree_targets)), key=lambda j: degree_targets[j], reverse=True):
+            if(degree_targets[i] > 0):
+                degree_targets[i] -= 1
+                break
 
+    remaining = degree_targets[:]
+    edges = set()
+    while(True):
+        active = [i for i in range(len(vertices)) if remaining[i] > 0]
+        if(not active):
+            break
+        active.sort(key=lambda i: remaining[i], reverse=True)
+        left = active[0]
+        degree = remaining[left]
+        if(degree >= len(active)):
+            raise RuntimeError('Unable to construct a valid graph from the requested degree sequence')
+        for right in active[1:degree + 1]:
+            edge = frozenset((left, right))
+            edges.add(edge)
+            remaining[right] -= 1
+        remaining[left] = 0
+        active.pop(0)
 
-
-
-
-
-
-
-
-
-
-
+    if(any(value != 0 for value in remaining)):
+        raise RuntimeError('Unable to construct a valid graph from the requested degree sequence')
+    for edge in edges:
+        left, right = tuple(edge)
+        vertices[left].addEdge(vertices[right])
+        vertices[right].addEdge(vertices[left])
 
 
 '''
@@ -245,8 +263,30 @@ output:
 def runSim(timesteps, population, immune, min_degree, max_degree, prob_cold_connection, prob_cold_connection_lonely,
            initial_num_exposed, initial_num_infected, immigration_prob, emmigration_prob, size_immigration, size_emmigration,
            prob_immigrant_exposed, prob_immigrant_infected, min_degree_immigrant, max_degree_immigrant, offspring_prob,
-           scale_immigration_emmigration, vaccin_strategy, vaccin_doses, exp_divide, degree_distribution, degree_data):
+           scale_immigration_emmigration, vaccin_strategy, vaccin_doses, exp_divide, degree_distribution, degree_data,
+           seed=None):
 
+    if(timesteps < 0 or population <= 0):
+        raise ValueError('timesteps must be non-negative and population must be positive')
+    if(immune + initial_num_exposed + initial_num_infected > population):
+        raise ValueError('initial compartment counts exceed population')
+    if(immune < 0 or initial_num_exposed < 0 or initial_num_infected < 0 or vaccin_doses < 0):
+        raise ValueError('initial compartment counts and vaccination doses must be non-negative')
+    if(exp_divide <= 0):
+        raise ValueError('exp_divide must be positive')
+    if(min_degree > max_degree or min_degree < 0 or max_degree < 0):
+        raise ValueError('invalid degree bounds')
+    if(degree_distribution not in ('random', 'multimodal')):
+        raise ValueError('unsupported degree distribution')
+    if(degree_distribution == 'multimodal'):
+        if(degree_data is None or len(degree_data) != 2 or len(degree_data[0]) != 2 or len(degree_data[1]) != 2):
+            raise ValueError('multimodal degree data must contain two [mean, fraction] entries')
+    if(min_degree_immigrant < 0 or max_degree_immigrant < min_degree_immigrant):
+        raise ValueError('invalid immigrant degree bounds')
+
+    if(seed is not None):
+        random.seed(seed)
+        np.random.seed(seed)
     #list and dicts to store data
     vertices, fatalities, current_population, S, E, I, R = [], {}, {}, {}, {}, {}, {}
 
@@ -274,41 +314,17 @@ def runSim(timesteps, population, immune, min_degree, max_degree, prob_cold_conn
 
     #add edges to vertices
 
-    #if degree distribution is random
     if(degree_distribution == 'random'):
-        for vertex in vertices:
-            while len(vertex.neighbours) < random.randint(min_degree, max_degree):
-                candidates = [v for v in vertices if len(v.neighbours) < max_degree - 1]
-                new_neighbour = random.choice(candidates)
-                if(new_neighbour != vertex):
-                    vertex.addEdge(new_neighbour)
-                    new_neighbour.addEdge(vertex)
+        targets = [random.randint(min_degree, max_degree) for _ in vertices]
+        buildConfigurationGraph(vertices, targets)
 
-    #if degree distribution is a multimodal distribution
     elif(degree_distribution == 'multimodal'):
-        for vertex in vertices[round(degree_data[0][1] * population): ]:
-            mean = degree_data[1][0]
-
-            while len(vertex.neighbours) < abs(round(np.random.normal(mean, mean * 0.1))):
-                candidates = [v for v in vertices if len(v.neighbours) < max_degree - 1]
-
-                new_neighbour = random.choice(candidates)
-
-                if(new_neighbour != vertex):
-                    vertex.addEdge(new_neighbour)
-                    new_neighbour.addEdge(vertex)
-
-        for vertex in vertices[0: round(degree_data[0][1] * population)]:
-            mean = degree_data[0][0]
-
-            while len(vertex.neighbours) < abs(round(np.random.normal(mean, mean * 0.1))):
-                candidates = [v for v in vertices if len(v.neighbours) < max_degree - 1]
-
-                new_neighbour = random.choice(candidates)
-
-                if(new_neighbour != vertex):
-                    vertex.addEdge(new_neighbour)
-                    new_neighbour.addEdge(vertex)
+        split = round(degree_data[0][1] * population)
+        targets = []
+        for i in range(population):
+            mean = degree_data[0][0] if i < split else degree_data[1][0]
+            targets.append(min(max_degree, max(min_degree, abs(round(np.random.normal(mean, mean * 0.1))))))
+        buildConfigurationGraph(vertices, targets)
 
     #store degree distribution
     dist = {}
@@ -316,61 +332,50 @@ def runSim(timesteps, population, immune, min_degree, max_degree, prob_cold_conn
         dist[i] = len([v for v in vertices if len(v.neighbours) == i])
         
 
-    #implement vaccination
+    host_count = len(vertices)
+    sum_degree = sum(len(v.neighbours) for v in vertices)
+    sum_degree_squared = sum(len(v.neighbours) ** 2 for v in vertices)
+    beta = sum(v.beta for v in vertices) / host_count
+    beta_symptoms = sum(v.beta_symptoms for v in vertices) / host_count
+    gamma = sum(v.gamma for v in vertices) / host_count
+    prob_symptoms = sum(v.prob_symptoms for v in vertices) / host_count
+    mean_degree = sum_degree / host_count
+    transmissibility = (beta * (1 - prob_symptoms) + beta_symptoms * prob_symptoms) * gamma / exp_divide
+    if(mean_degree > 0):
+        R0 = transmissibility * (sum_degree_squared / host_count - mean_degree) / mean_degree
+    else:
+        R0 = 0.0
+
     if vaccin_strategy:
-        #list of vertices that has received vaccine
-        vaccinated, i = [], vaccin_doses
+        vaccinated = []
+        doses = min(int(vaccin_doses), host_count)
 
-        #acquaintance vaccination strategy
         if(vaccin_strategy == 'random'):
-            while i > 0:
-                vertex = random.choice([v for v in vertices if v not in vaccinated])
+            candidates = [v for v in vertices if v.susceptible]
+            random.shuffle(candidates)
+            for vertex in candidates[:doses]:
                 vertex.setStatus('recovered', 0)
+                vertex.vaccinated = True
                 vaccinated.append(vertex)
-                i -= 1
-            
+
         elif(vaccin_strategy == 'acquaintance_vaccination'):
-            vertex = None
-            
-            while i > 0:
-                #if no candidate for vaccin available, choose one at random
-                if not vertex:
-                    vertex = random.choice([v for v in vertices if v not in vaccinated])
+            while len(vaccinated) < doses:
+                candidates = [v for v in vertices if v.susceptible and v not in vaccinated]
+                if(not candidates):
+                    break
 
-                #vaccinate vertex
-                vertex.setStatus('recovered', 0)
-                vaccinated.append(vertex)
+                if(len(vaccinated) == 0):
+                    anchor = random.choice(candidates)
+                else:
+                    neighbours = [
+                        v for v in vaccinated[-1].neighbours
+                        if v.susceptible and v not in vaccinated
+                    ]
+                    anchor = random.choice(neighbours) if neighbours else random.choice(candidates)
 
-                #choose a random neighbour of vertex for vaccination
-                try:
-                    vertex = random.choice([v for v in vertex.neighbours if v not in vaccinated])
-                    
-                #no valid neighbours who can receive vaccin
-                except IndexError: 
-                    vertex = None
-                
-                i -= 1
-
-    #estimate R0
-    sum_degree, max_degree, beta, beta_symptoms, gamma, prob_symptoms = 0, 0, 0, 0, 0, 0
-    for v in vertices:
-        sum_degree += len(v.neighbours)
-        beta += v.beta
-        beta_symptoms += v.beta_symptoms
-        gamma += v.gamma
-        prob_symptoms += v.prob_symptoms
-
-        if(len(v.neighbours) > max_degree):
-            max_degree = len(v.neighbours)
-
-    mean_degree = sum_degree / population
-    beta /= population
-    beta_symptoms /= population
-    gamma /= population
-    prob_symptoms /= population
-    variance = max_degree - mean_degree
-    p = (beta * (1 - prob_symptoms) + beta_symptoms * prob_symptoms) * gamma / exp_divide
-    R0 = p * (mean_degree + (variance - mean_degree)/mean_degree)  
+                anchor.setStatus('recovered', 0)
+                anchor.vaccinated = True
+                vaccinated.append(anchor)
 
     #main loop, for each timestep
     for t in range(timesteps):
@@ -384,24 +389,25 @@ def runSim(timesteps, population, immune, min_degree, max_degree, prob_cold_conn
 
             #scale immigration based on population size
             if scale_immigration_emmigration:
-                if(current_population[t] <= population * 0.5):
+                ratio = current_population[t] / population
+                if(ratio <= 0.5):
                     base_immigration *= 8
-                elif(current_population[t] <= population * 0.7):
+                elif(ratio <= 0.7):
                     base_immigration *= 4
-                elif(current_population[t] <= population * 0.85):
+                elif(ratio <= 0.85):
                     base_immigration *= 2
-                elif(current_population[t] <= population * 0.95):
+                elif(ratio <= 0.95):
                     base_immigration *= 1.5
-                elif(current_population[t] < population):
+                elif(ratio < 1.0):
                     base_immigration *= 1.2
-                elif(current_population[t] > population):
-                    base_immigration /= 1.2
-                elif(current_population[t] > population * 1.1):
-                    base_immigration /= 2
-                elif(current_population[t] > population * 1.25):
-                    base_immigration /= 4
-                elif(current_population[t] > population * 1.5):
+                elif(ratio > 1.5):
                     base_immigration /= 8
+                elif(ratio > 1.25):
+                    base_immigration /= 4
+                elif(ratio > 1.1):
+                    base_immigration /= 2
+                elif(ratio > 1.0):
+                    base_immigration /= 1.2
             
             #add indicated number of new vertices to the system
             for _ in range(int(base_immigration)):
@@ -416,10 +422,11 @@ def runSim(timesteps, population, immune, min_degree, max_degree, prob_cold_conn
                     immigrant.setStatus('infected', t)
 
                 #connect immigrating vertex to indicated number of neighbours
-                for _ in range(random.randint(min_degree_immigrant, max_degree_immigrant)):
-                    new_neighbour = random.choice([v for v in vertices if v != immigrant])
-                    immigrant.addEdge(new_neighbour)
-                    new_neighbour.addEdge(immigrant)
+                if(vertices):
+                    for _ in range(random.randint(min_degree_immigrant, max_degree_immigrant)):
+                        new_neighbour = random.choice([v for v in vertices if v != immigrant])
+                        immigrant.addEdge(new_neighbour)
+                        new_neighbour.addEdge(immigrant)
 
                 vertices.append(immigrant)
 
@@ -430,17 +437,18 @@ def runSim(timesteps, population, immune, min_degree, max_degree, prob_cold_conn
             
             #scale emmigration based on population size
             if scale_immigration_emmigration:
-                if(current_population[t] > population):
-                    base_emmigration *= 1.5
-                elif(current_population[t] > population * 1.1):
-                    base_emmigration *= 4
-                elif(current_population[t] > population * 1.25):
-                    base_emmigration *= 8
-                elif(current_population[t] > population * 1.5):
+                ratio = current_population[t] / population
+                if(ratio > 1.5):
                     base_emmigration *= 15
+                elif(ratio > 1.25):
+                    base_emmigration *= 8
+                elif(ratio > 1.1):
+                    base_emmigration *= 4
+                elif(ratio > 1.0):
+                    base_emmigration *= 1.5
                 
             #remove indicated number of vertices from system
-            for _ in range(int(base_emmigration)):
+            for _ in range(min(int(base_emmigration), len(vertices))):
                 emmigrant = random.choice(vertices)
 
                 #remove edges between emmigrating vertex and its neighbours
@@ -449,8 +457,12 @@ def runSim(timesteps, population, immune, min_degree, max_degree, prob_cold_conn
 
                 vertices.remove(emmigrant)
 
+        current_population[t] = len(vertices)
+
         #for each vertex in the graph
-        for vertex in vertices:
+        for vertex in list(vertices):
+            if(vertex not in vertices):
+                continue
             #vertex doesnt have any neighbours
             if(len(vertex.neighbours) == 0): 
                 #vertex looks for others to connect with
@@ -473,6 +485,7 @@ def runSim(timesteps, population, immune, min_degree, max_degree, prob_cold_conn
                     offspring.addEdge(parent2)
                     vertex.addEdge(offspring)
                     parent2.addEdge(offspring)
+                    vertices.append(offspring)
 
             if(random.uniform(0, 1) < prob_cold_connection):
                 #vertex makes a connection with another vertex without having mutual neighbours
@@ -493,6 +506,8 @@ def runSim(timesteps, population, immune, min_degree, max_degree, prob_cold_conn
 
                 vertices.remove(vertex)
 
+        current_population[t] = len(vertices)
+
         #count number of vertices in each stage at current timestep
         S[t], E[t], I[t], R[t] = 0, 0, 0, 0
         for v in vertices:
@@ -504,10 +519,6 @@ def runSim(timesteps, population, immune, min_degree, max_degree, prob_cold_conn
                 I[t] += 1
             elif(v.recovered):
                 R[t] += 1
-
-        #vaccinated hosts are not considered recovered from disease
-        if vaccin_strategy:
-            R[t] -= vaccin_doses
 
         #number of deaths at current timestep
         fatalities[t] = deaths
@@ -541,7 +552,7 @@ if __name__ == '__main__':
     exp_divide = 3.0
 
     #probability of edge forming between non neighbouring vertices
-    prob_cold_connection = abs(np.random.normal(0.02, 0.008)) 
+    prob_cold_connection = min(1.0, max(0.0, abs(np.random.normal(0.02, 0.008))))
 
     #probability of edge forming between vertex of degree 0 and random vertex
     prob_cold_connection_lonely = 0.5 
@@ -594,7 +605,7 @@ if __name__ == '__main__':
     i = 0
     while i < num_tests:
         #run simulation
-        vertices, R0, fatalities, current_population, dist, S, E, I, R = runSim(timesteps, population, immune, min_degree, max_degree, prob_cold_connection, prob_cold_connection_lonely, initial_num_exposed, initial_num_infected, immigration_prob, emmigration_prob, size_immigration, size_emmigration, prob_immigrant_exposed, prob_immigrant_infected, min_degree_immigrant, max_degree_immigrant, offspring_prob, scale_immigration_emmigration, vaccin_strategy, vaccin_doses, exp_divide, degree_distribution, degree_data)
+        vertices, R0, fatalities, current_population, dist, S, E, I, R = runSim(timesteps, population, immune, min_degree, max_degree, prob_cold_connection, prob_cold_connection_lonely, initial_num_exposed, initial_num_infected, immigration_prob, emmigration_prob, size_immigration, size_emmigration, prob_immigrant_exposed, prob_immigrant_infected, min_degree_immigrant, max_degree_immigrant, offspring_prob, scale_immigration_emmigration, vaccin_strategy, vaccin_doses, exp_divide, degree_distribution, degree_data, 12345 + i + no_outbreak)
 
         #if the outbreak reaches required size
         if(R[timesteps-1] >= population * min_outbreak_size):
